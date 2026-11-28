@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+mod ceiling_feedback;
 mod controller;
 mod fps_window;
 mod pid;

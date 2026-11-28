@@ -29,12 +29,13 @@ pub mod fps_monitor;
 pub mod cpu_monitor;
 mod sampling;
 
-use crate::common::DaemonEvent;
+use crate::common::{DaemonEvent, FasMonitorRequest};
 use crate::fluent_args;
 use crate::i18n::{t, t_with_args};
+use tokio::sync::watch;
 
 // 启动函数
-pub fn start_monitor(tx: Sender<DaemonEvent>) -> Result<(), Box<dyn Error>> {
+pub fn start_monitor(tx: Sender<DaemonEvent>, fas_monitor: watch::Receiver<FasMonitorRequest>) -> Result<(), Box<dyn Error>> {
     info!("{}", t("monitor-starting"));
     info!("[Main] kernel={}, page_size={}",
         std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim(),
@@ -99,10 +100,11 @@ pub fn start_monitor(tx: Sender<DaemonEvent>) -> Result<(), Box<dyn Error>> {
 
     // 5. FPS worker owns its poll loop and reports initialization/runtime errors.
     let tx_fps = tx.clone();
+    let fps_request = fas_monitor.clone();
     thread::Builder::new()
         .name("fps_monitor_ebpf".to_string())
         .spawn(move || {
-            if let Err(e) = fps_monitor::start_fps_loop(tx_fps.clone()) {
+            if let Err(e) = fps_monitor::start_fps_loop(tx_fps.clone(), fps_request) {
                 error!("{}", t_with_args("monitor-fps-crashed", &fluent_args!("error" => format!("{e:#}"))));
             }
             let _ = tx_fps.send(DaemonEvent::FpsProbeUnavailable);
@@ -113,9 +115,9 @@ pub fn start_monitor(tx: Sender<DaemonEvent>) -> Result<(), Box<dyn Error>> {
     thread::Builder::new()
         .name("cpu_monitor_ebpf".to_string())
         .spawn(move || {
-            if let Ok(rt) = tokio::runtime::Runtime::new() {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_time().build() {
                 rt.block_on(async {
-                    if let Err(e) = cpu_monitor::start_cpu_loop(tx_cpu.clone()).await {
+                    if let Err(e) = cpu_monitor::start_cpu_loop(tx_cpu.clone(), fas_monitor).await {
                         error!("{}", t_with_args("monitor-cpu-crashed", &fluent_args!("error" => format!("{e:#}"))));
                     }
                 });
@@ -144,6 +146,7 @@ mod tests {
         assert!(cpu.programs.contains_key("handle_sched_switch"));
         assert!(!cpu.programs.contains_key("handle_frame"));
         assert!(cpu.maps.contains_key("CORE_IDLE_TIME"));
+        assert!(cpu.maps.contains_key("TRACK_THREADS"));
         assert!(!cpu.maps.contains_key("RING_BUF"));
         assert!(!cpu.maps.contains_key("FRAME_EVENTS"));
 
@@ -157,6 +160,7 @@ mod tests {
             assert!(fps.maps.contains_key(map));
             assert!(!fps.maps.contains_key(other));
             assert!(!fps.maps.contains_key("CORE_IDLE_TIME"));
+            assert!(!fps.maps.contains_key("TRACK_THREADS"));
         }
     }
 }

@@ -16,14 +16,14 @@
  */
 
 use crate::{
-    common::DaemonEvent,
-    monitor::{app_detect, sampling::runtime_delta},
+    common::{DaemonEvent, FasMonitorRequest},
+    monitor::sampling::runtime_delta,
     utils::get_ktime_ns,
 };
 use anyhow::{Context, Result};
 use aya::{
     Ebpf,
-    maps::{HashMap as BpfHashMap, MapData, PerCpuArray},
+    maps::{Array, HashMap as BpfHashMap, MapData, PerCpuArray},
     programs::TracePoint,
 };
 use log::{debug, info};
@@ -32,8 +32,12 @@ use std::{
     sync::mpsc::Sender,
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
-pub async fn start_cpu_loop(tx: Sender<DaemonEvent>) -> Result<()> {
+pub async fn start_cpu_loop(
+    tx: Sender<DaemonEvent>,
+    mut request: watch::Receiver<FasMonitorRequest>,
+) -> Result<()> {
     // The CPU ELF contains no FPS maps. Owned maps and the program are dropped
     // together on failure, without leaked Ebpf objects or detached sampler tasks.
     let mut bpf = Ebpf::load(aya::include_bytes_aligned!(concat!(
@@ -69,10 +73,14 @@ pub async fn start_cpu_loop(tx: Sender<DaemonEvent>) -> Result<()> {
         .take_map("THREAD_RUN_TIME")
         .context("THREAD_RUN_TIME")?
         .try_into()?;
+    let mut track_threads: Array<_, u32> = bpf
+        .take_map("TRACK_THREADS")
+        .context("TRACK_THREADS")?
+        .try_into()?;
 
     let mut last_cores: HashMap<u32, (u64, u64)> = HashMap::new();
     let mut last_threads: HashMap<u32, u64> = HashMap::new();
-    let mut last_pid = 0;
+    let mut last_target = None;
     let mut last_time = get_ktime_ns();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -80,6 +88,19 @@ pub async fn start_cpu_loop(tx: Sender<DaemonEvent>) -> Result<()> {
     info!("[CPU Monitor] CPU eBPF monitor initialized");
     loop {
         tick.tick().await;
+        if request.has_changed().is_err() {
+            return Ok(());
+        }
+        let target = request.borrow_and_update().foreground_target;
+        if target != last_target {
+            if target.is_some() != last_target.is_some() {
+                track_threads
+                    .set(0, u32::from(target.is_some()), 0)
+                    .context("update FAS thread accounting")?;
+            }
+            last_threads.clear();
+            last_target = target;
+        }
         let sampled_at = Instant::now();
         let cpus = aya::util::online_cpus()
             .map_err(|(_, e)| e)
@@ -116,7 +137,9 @@ pub async fn start_cpu_loop(tx: Sender<DaemonEvent>) -> Result<()> {
             let adjusted = if tid == 0 {
                 (raw_idle.saturating_add(pending), raw_busy)
             } else {
-                *pending_by_tid.entry(tid).or_default() += pending;
+                if target.is_some() {
+                    *pending_by_tid.entry(tid).or_default() += pending;
+                }
                 (raw_idle, raw_busy.saturating_add(pending))
             };
             if let Some(previous) = last_cores.insert(cpu, adjusted) {
@@ -130,18 +153,19 @@ pub async fn start_cpu_loop(tx: Sender<DaemonEvent>) -> Result<()> {
             }
         }
         last_cores.retain(|cpu, _| cpus.contains(cpu));
-        let pid = app_detect::get_current_pid().max(0) as u32;
-        if pid != last_pid {
+        if !initialized {
             last_threads.clear();
-            last_pid = pid;
+            continue;
         }
+
         // The scheduler expects the busiest foreground thread, not a sum of
         // unrelated TGIDs. Resolve membership from /proc and difference full
         // snapshots, including pending runtime on both sides of the sample.
-        let mut next_threads = HashMap::new();
-        let mut foreground_max_util = 0.0f32;
-        if pid > 0 {
-            if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        let mut foreground_load = None;
+        if let Some(target) = target {
+            let mut next_threads = HashMap::new();
+            let mut foreground_max_util: Option<f32> = None;
+            if let Ok(entries) = std::fs::read_dir(format!("/proc/{}/task", target.pid)) {
                 for entry in entries.flatten() {
                     let Some(tid) = entry
                         .file_name()
@@ -157,27 +181,33 @@ pub async fn start_cpu_loop(tx: Sender<DaemonEvent>) -> Result<()> {
                     };
                     let current =
                         raw.saturating_add(pending_by_tid.get(&tid).copied().unwrap_or(0));
-                    let delta = runtime_delta(last_threads.get(&tid).copied(), current);
-                    foreground_max_util =
-                        foreground_max_util.max((delta as f32 / elapsed as f32).clamp(0.0, 1.0));
+                    let previous = last_threads.get(&tid).copied();
+                    if previous.is_some() {
+                        let delta = runtime_delta(previous, current);
+                        let util = (delta as f32 / elapsed as f32).clamp(0.0, 1.0);
+                        foreground_max_util = Some(foreground_max_util.map_or(util, |max| max.max(util)));
+                    }
                     next_threads.insert(tid, current);
                 }
             }
-        }
-        last_threads = next_threads;
-        if !initialized {
-            continue;
+            last_threads = next_threads;
+            foreground_load = foreground_max_util.map(|util| (target, util));
         }
         count = count.wrapping_add(1);
         if count % 25 == 0 {
-            debug!(
-                "[CPU Monitor] cores={core_utils:?}, pid={pid}, foreground={foreground_max_util:.3}"
-            );
+            if let Some((target, utilization)) = foreground_load {
+                debug!(
+                    "[CPU Monitor] cores={core_utils:?}, pid={}, foreground={utilization:.3}",
+                    target.pid
+                );
+            } else {
+                debug!("[CPU Monitor] cores={core_utils:?}");
+            }
         }
         if tx
             .send(DaemonEvent::SystemLoadUpdate {
                 core_utils,
-                foreground_max_util,
+                foreground_load,
                 sampled_at,
             })
             .is_err()

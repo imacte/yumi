@@ -16,11 +16,8 @@
  */
 
 use crate::{
-    common::DaemonEvent,
-    monitor::{
-        app_detect,
-        sampling::{FrameClock, FrameSample},
-    },
+    common::{DaemonEvent, FasMonitorRequest},
+    monitor::sampling::{FrameClock, FrameSample},
     utils::get_ktime_ns,
 };
 use anyhow::{Context, Result};
@@ -44,6 +41,7 @@ use std::{
     sync::mpsc::Sender,
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
 const LIBGUI_PATH: &str = "/system/lib64/libgui.so";
 
@@ -158,7 +156,6 @@ struct FpsManager {
     bpf: Ebpf,
     transport: Transport,
     link: Option<UProbeLinkId>,
-    current_pid: u32,
     clock: FrameClock,
 }
 
@@ -212,13 +209,12 @@ impl FpsManager {
             bpf,
             transport,
             link: None,
-            current_pid: 0,
             clock: FrameClock::default(),
         })
     }
 
     fn switch_pid(&mut self, new_pid: u32) -> Result<()> {
-        self.current_pid = 0;
+        let pid = NonZeroU32::new(new_pid).context("invalid FPS target PID")?;
         self.clock.reset(get_ktime_ns());
         let program: &mut UProbe = self
             .bpf
@@ -228,9 +224,6 @@ impl FpsManager {
         if let Some(link) = self.link.take() {
             program.detach(link).context("detach old FPS probe")?;
         }
-        let Some(pid) = NonZeroU32::new(new_pid) else {
-            return Ok(());
-        };
         let scope = UProbeScope::OneProcess(pid);
         // Aya resolves the symbol against the device library before attaching, so
         // every candidate that the release does not export fails fast here.
@@ -243,7 +236,6 @@ impl FpsManager {
             ) {
                 Ok(link) => {
                     self.link = Some(link);
-                    self.current_pid = new_pid;
                     info!("[FPS Monitor] Attached to PID {new_pid} via {symbol}");
                     return Ok(());
                 }
@@ -268,9 +260,29 @@ impl FpsManager {
     }
 }
 
-// This function owns the entire worker. Returning an error reaches the monitor
-// supervisor; there are no detached PID watchers or permanently pending tasks.
-pub fn start_fps_loop(tx: Sender<DaemonEvent>) -> Result<()> {
+pub fn start_fps_loop(
+    tx: Sender<DaemonEvent>,
+    mut request: watch::Receiver<FasMonitorRequest>,
+) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    while request.has_changed().is_ok() {
+        // With no FAS target, wait without a timer, BPF object, or perf buffers.
+        if runtime.block_on(request.wait_for(|state| state.fps_target.is_some())).is_err() {
+            break;
+        }
+        if !run_fps_session(&tx, &mut request)? {
+            break;
+        }
+        info!("[FPS Monitor] Released probe and buffers; waiting for a FAS target");
+    }
+    Ok(())
+}
+
+// Return true when the target goes idle and false when the scheduler exits.
+fn run_fps_session(
+    tx: &Sender<DaemonEvent>,
+    request: &mut watch::Receiver<FasMonitorRequest>,
+) -> Result<bool> {
     let mut manager = FpsManager::new()?;
     let mut poll = Poll::new()?;
     manager
@@ -283,22 +295,36 @@ pub fn start_fps_loop(tx: Sender<DaemonEvent>) -> Result<()> {
     };
     info!("[FPS Monitor] {backend} initialized; waiting for target PID");
     let mut events = Events::with_capacity(64);
-    let mut target_pid = 0;
+    let mut requested_target = None;
+    let mut attached_target = None;
+    let mut attach_failed = false;
     let mut next_attach = Instant::now();
     let mut next_cpu_refresh = Instant::now() + Duration::from_secs(1);
-    loop {
+    while request.has_changed().is_ok() {
+        let Some(target) = request.borrow_and_update().fps_target else {
+            return Ok(true);
+        };
         let now = Instant::now();
-        let pid = app_detect::get_current_pid().max(0) as u32;
-        if pid != target_pid {
-            target_pid = pid;
+        if requested_target != Some(target) {
+            requested_target = Some(target);
             next_attach = now;
+            attach_failed = false;
         }
-        if manager.current_pid != target_pid && now >= next_attach {
+        if attached_target != Some(target) && now >= next_attach {
             if tx.send(DaemonEvent::FpsProbeUnavailable).is_err() {
-                return Ok(());
+                return Ok(false);
             }
-            if let Err(error) = manager.switch_pid(target_pid) {
-                warn!("[FPS Monitor] {error:#}; retrying in 2 seconds");
+            attached_target = None;
+            match manager.switch_pid(target.pid) {
+                Ok(()) => {
+                    attached_target = Some(target);
+                    attach_failed = false;
+                }
+                Err(error) if attach_failed => debug!("[FPS Monitor] {error:#}; retrying in 2 seconds"),
+                Err(error) => {
+                    warn!("[FPS Monitor] {error:#}; retrying in 2 seconds");
+                    attach_failed = true;
+                }
             }
             next_attach = now + Duration::from_secs(2);
         }
@@ -313,13 +339,16 @@ pub fn start_fps_loop(tx: Sender<DaemonEvent>) -> Result<()> {
             return Err(error).context("poll FPS event buffers");
         }
         let (frames, lost) = manager.transport.drain();
+        if attached_target != Some(target) || request.borrow().fps_target != Some(target) {
+            continue;
+        }
         let ktime = get_ktime_ns();
         if lost > 0 {
             warn!("[FPS Monitor] Lost {lost} perf events; resetting frame baseline");
             manager.clock.reset(ktime);
         }
         for frame in frames {
-            if manager.current_pid == 0 || frame.pid != manager.current_pid {
+            if frame.pid != target.pid {
                 continue;
             }
             if let Some(frame_delta_ns) = manager.clock.ingest(frame.ktime_ns, ktime) {
@@ -327,16 +356,17 @@ pub fn start_fps_loop(tx: Sender<DaemonEvent>) -> Result<()> {
                 if tx
                     .send(DaemonEvent::FrameUpdate {
                         frame_delta_ns,
-                        pid: frame.pid,
+                        target,
                         sampled_at,
                     })
                     .is_err()
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
     }
+    Ok(false)
 }
 
 #[cfg(test)]

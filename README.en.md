@@ -99,7 +99,7 @@ yumi offers five performance modes:
 
 CLG uses CPU utilization from eBPF, EMA smoothing, rate limits, and a headroom factor to set a frequency ceiling for each cluster. In the WebUI’s Detailed Config view, each CLG mode and FAS can set Frequency steps below target (`freq_range_steps_below`). CLG defaults to two steps and FAS defaults to one. A value of 0 uses only the target frequency. The available frequency steps and performance floor bound the lower limit. By default, Fast mode sets its floor equal to its ceiling, allowing only the top frequency step.
 
-In the WebUI's Detailed Config view, each CLG mode and FAS can select a CPU governor. The YAML keys are each mode's `cpu_load_governor.governor` in `config.yaml` and `fas_rules.governor` in `rules.yaml`. The default, `system`, uses the governor active before Yumi took control. A supported `schedutil` governor selects frequencies within the range based on load. The `performance` governor requests the top of the range.
+In the WebUI's Detailed Config view, each CLG mode and FAS can select a CPU governor. The YAML keys are each mode's `cpu_load_governor.governor` in `config.yaml` and `fas_rules.governor` in `rules.yaml`. CLG defaults to the governor active before Yumi took control. FAS defaults to `schedutil`, which selects frequencies within the range based on load. FAS keeps the original governor if the device lacks support or the configuration explicitly selects `system`.
 
 When the screen is off, the system automatically enters **Doze mode**, where CLG is reconfigured with extreme power-saving parameters (performance ceiling locked to 40%, extremely sluggish frequency ramp-up, instant ramp-down), dramatically reducing standby power consumption.
 
@@ -153,8 +153,8 @@ FAS (Frame Aware Scheduling) is yumi's built-in frame-aware dynamic frequency sc
 
 The FAS engine maintains a **perf_index** (performance index, range 0.0–1.0) and adjusts it via a PID controller based on real-time frame time feedback:
 
-  * **Frame time exceeds budget** → PID output is negative → perf_index rises → CPU frequency increases
-  * **Frame time meets budget** → PID output is positive → perf_index slowly falls → CPU frequency decreases
+  * **A frame exceeds its time budget** → FAS considers raising the frequency ceiling according to the latest foreground CPU load
+  * **Frames meet their time budget** → FAS can lower the range while the kernel governor selects the frequency
   * **perf_index is mapped to actual frequency steps for each core cluster via capacity_weight**
 
 The PID controller uses three configurable coefficients (kp, ki, kd) to control proportional, integral, and derivative responses respectively. The integral term features a leak mechanism to prevent saturation, and the derivative term uses low-pass filtering to suppress noise.
@@ -162,7 +162,8 @@ The PID controller uses three configurable coefficients (kp, ki, kd) to control 
 #### Core Mechanisms
 
   * **Automatic Frame Rate Gear Switching**: Supports multiple frame rate targets (e.g., 30/60/90/120/144 fps) with automatic up/downshift based on actual rendering capability. Before downshifting, the engine first attempts a boost to confirm whether a downshift is truly necessary, preventing false downshifts. Supports low-perf stable-framerate upgrades and extreme framerate native gear detection.
-  * **CPU Load-Assisted Frequency Scaling**: Uses the foreground heaviest thread utilization collected via eBPF (EMA-smoothed) to apply a util_cap soft ceiling on perf_index, preventing frequency from running high with no actual load.
+  * **CPU Load-Assisted Ceiling Increases** use the latest utilization of the busiest foreground thread to scale the response to a late frame. Low utilization holds the ceiling, and high utilization allows the full increase. Missing or stale samples fall back to frame timing.
+  * **Ceiling Increase Verification** checks frame times after a higher ceiling takes effect. If frames remain over budget and average frame time improves by less than 5%, FAS reverts the increase and waits 2 seconds before retrying.
   * **Auto Capacity Weight Detection**: Reads each core cluster's `cpu_capacity` at runtime and automatically computes capacity_weight (higher weight for big cores) — no manual core architecture configuration needed.
   * **Per-App Configuration**: Supports individual frame rate gear lists and frame rate margins for each game, with runtime dynamic matching to the nearest gear.
   * **Loading Scene Detection**: Automatically identifies game loading screens (sustained heavy frames). Upon entering loading state, it locks to mid-to-high frequencies and resumes normal scheduling with protection after loading ends.
@@ -178,7 +179,7 @@ FAS parameters are configured in the `fas_rules` section of `rules.yaml`:
 
 ```yaml
 fas_rules:
-  governor: system
+  governor: schedutil
   freq_range_steps_below: 1
   fps_gears: [30.0, 60.0, 90.0, 120.0, 144.0]
   fps_margin: 3.0
@@ -257,7 +258,6 @@ fas_rules:
 | `post_loading_perf` | float | 0.65 | perf_index after loading ends. |
 | `core_temp_threshold` | float | 0.0 | Temperature throttling threshold (°C). 0 = disabled. |
 | `core_temp_throttle_perf` | float | 0.70 | Performance ceiling during temperature throttling. |
-| `util_cap_divisor` | float | 0.45 | Divisor for CPU load-assisted frequency scaling (smaller = more aggressive throttling). |
 | `upgrade_confirm_frames` | int | 60 | Consecutive frames meeting target before gear upgrade is executed. |
 | `downgrade_confirm_frames` | int | 90 | Consecutive frames below target before gear downgrade is executed. |
 | `upgrade_cooldown_after_downgrade` | int | 90 | Upgrade cooldown frames after a downgrade, preventing gear oscillation. |
@@ -551,7 +551,7 @@ Attached to a `libgui.so` frame submission function (uprobe), triggered on every
 
   * Check that `fps_gears` in `rules.yaml` includes the target frame rate.
   * Increasing `fps_margin` provides more headroom and reduces boundary fluctuations.
-  * Check the FAS heartbeat entries in the logs (output every 30 frames) to confirm the scheduling state is normal.
+  * At DEBUG level, check the FAS heartbeat entries, logged at most once per second while FAS is active.
   * If the frequency is being overridden by thermal throttling, a "freq mismatch" message will appear in the logs — this is normal verification and recovery behavior.
   * Try configuring dedicated parameters for the game in `per_app_profiles`.
 

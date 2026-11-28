@@ -19,7 +19,7 @@ use crate::fas_types::{FasRulesConfig, ClusterProfile};
 use crate::scheduler::cpufreq::PolicyFrequency;
 use std::fs;
 use std::time::{Duration, Instant};
-use log::{info, warn};
+use log::{debug, info, warn};
 
 use crate::i18n::{t, t_with_args};
 use crate::fluent_args;
@@ -90,7 +90,6 @@ impl FasController {
         self.cfg.core_temp_throttle_perf = new_rules.core_temp_throttle_perf;
         self.cfg.pid = new_rules.pid.clone();
         self.cfg.fps_margin = new_rules.fps_margin.clone();
-        self.cfg.util_cap_divisor = new_rules.util_cap_divisor;
 
         // PID 系数变更时重置积分器
         if (old_kp - new_rules.pid.kp).abs() > 0.001
@@ -144,11 +143,12 @@ impl FasController {
 
         self.temp_threshold = new_rules.core_temp_threshold;
         self.refresh_cached_values();
+        self.ceiling_feedback = Default::default();
         if limits_changed {
             for policy in &mut self.policies {
                 policy.pending = true;
             }
-            self.apply_freqs();
+            self.apply_freqs(false);
         }
 
         info!("{}", t_with_args("fas-rules-reloaded", &fluent_args!(
@@ -159,10 +159,11 @@ impl FasController {
         )));
     }
 
-    pub(super) fn apply_freqs(&mut self) {
+    // Return the rollback point after writing a higher ceiling.
+    pub(super) fn apply_freqs(&mut self, immediate: bool) -> Option<f32> {
         self.freq_force_counter = self.freq_force_counter.wrapping_add(1);
         let interval = self.cfg.freq_force_reapply_interval;
-        let refresh = interval > 0 && self.freq_force_counter % interval == 0;
+        let refresh = immediate || (interval > 0 && self.freq_force_counter % interval == 0);
 
         let verify_interval = self.cfg.verify_freq_interval_secs;
         let verify = verify_interval > 0
@@ -172,22 +173,11 @@ impl FasController {
         }
 
         let floor = self.effective_perf_floor().min(self.cfg.perf_ceil);
-        let mut effective_perf = self.perf_index.clamp(floor, self.cfg.perf_ceil);
-
-        // 利用率软封顶 — 使用 EMA 平滑值，增加多重保护防止断崖
-        let in_jank = self.jank_cooldown > 0 || self.jank_streak > 0;
-        let near_floor = self.perf_index < floor + 0.10;
-        // 热降频检测：fg_util 骤降但 perf_index 高 → 内核在限频，util 数据不可信
-        let thermal_suspected = self.ema_fg_util < 0.25 && self.perf_index > 0.50;
-
-        if !in_jank && !near_floor && !thermal_suspected && self.ema_fg_util > 0.05 {
-            let divisor = self.cfg.util_cap_divisor.max(0.1);
-            let util_cap = (self.ema_fg_util / divisor).clamp(0.40, 1.0);
-            if effective_perf > util_cap {
-                // 降低激进程度：0.92/0.08 替代原来的 0.80/0.20
-                effective_perf = effective_perf * 0.92 + util_cap * 0.08;
-            }
-        }
+        let effective_perf = self.perf_index.clamp(floor, self.cfg.perf_ceil);
+        let previous_perf = self.applied_perf;
+        let mut all_applied = !self.policies.is_empty();
+        let mut raised = false;
+        let mut lowered = false;
 
         for policy in &mut self.policies {
             if verify && !policy.pending {
@@ -196,14 +186,32 @@ impl FasController {
 
             let hold = policy.freq_hold_frames > 0;
             policy.freq_hold_frames = policy.freq_hold_frames.saturating_sub(1);
-            if hold && !refresh && !policy.pending { continue; }
-
             let range = policy.range_for_perf(effective_perf, floor, self.cfg.freq_range_steps_below);
-            if policy.pending || (range != policy.frequency.applied_range()
+            let previous = policy.frequency.applied_range();
+            if hold && !refresh && !policy.pending {
+                all_applied &= range == previous;
+                continue;
+            }
+            if policy.pending || (range != previous
                 && (refresh || policy.range_changed(range, self.cfg.freq_hysteresis)))
             {
                 policy.apply_range(range);
             }
+            let applied = policy.frequency.applied_range();
+            all_applied &= !policy.pending && applied == range;
+            raised |= applied.max > previous.max;
+            lowered |= applied.max < previous.max;
+        }
+        if all_applied || raised || lowered {
+            self.applied_perf = Some(effective_perf);
+        }
+        if lowered {
+            self.ceiling_feedback.ceiling_lowered();
+        }
+        if raised && !lowered {
+            previous_perf
+        } else {
+            None
         }
     }
     // ════════════════════════════════════════════════════════════
@@ -228,24 +236,14 @@ impl FasController {
         }
         self.fps_margin = fas_rules.fps_margin;
 
-        for path in ["/sys/module/perfmgr/parameters/perfmgr_enable",
-            "/sys/module/mtk_fpsgo/parameters/perfmgr_enable"] {
-            if !self.saved_perfmgr.iter().any(|(saved, _)| saved == path) {
-                if let Ok(value) = fs::read_to_string(path) {
-                    self.saved_perfmgr.push((path.to_string(), value));
-                    let _ = crate::utils::write_to_file(path, "0");
-                }
-            }
-        }
-
         // [修改项] 动态拉取 CPU policy 列表
         let clusters = crate::scheduler::get_cpu_policies();
 
         let auto_w = if fas_rules.auto_capacity_weight {
             crate::scheduler::auto_compute_capacity_weights(&clusters).map(|w| {
-                info!("{}", t("fas-auto-capacity"));
+                debug!("{}", t("fas-auto-capacity"));
                 for &(pid, wt) in &w {
-                    info!("{}", t_with_args("fas-auto-capacity-core", &fluent_args!(
+                    debug!("{}", t_with_args("fas-auto-capacity-core", &fluent_args!(
                         "pid" => pid.to_string(),
                         "cap" => crate::scheduler::probe_policy_capacity(pid).unwrap_or(0).to_string(),
                         "weight" => format!("{:.2}", wt)
@@ -257,8 +255,7 @@ impl FasController {
 
         for (idx, policy) in clusters.iter().enumerate() {
             let pid = policy.id;
-            let Some(mut frequency) = PolicyFrequency::open(policy) else { continue; };
-            frequency.select_governor(fas_rules.governor.as_deref());
+            let Some(frequency) = PolicyFrequency::open(policy) else { continue; };
             let available = frequency.available_range();
 
             let profile = auto_w.as_ref()
@@ -275,6 +272,22 @@ impl FasController {
 
             self.policies.push(PolicyController::new(frequency, profile));
         }
+        if self.policies.is_empty() {
+            return;
+        }
+
+        for path in ["/sys/module/perfmgr/parameters/perfmgr_enable",
+            "/sys/module/mtk_fpsgo/parameters/perfmgr_enable"] {
+            if !self.saved_perfmgr.iter().any(|(saved, _)| saved == path) {
+                if let Ok(value) = fs::read_to_string(path) {
+                    self.saved_perfmgr.push((path.to_string(), value));
+                    let _ = crate::utils::write_to_file(path, "0");
+                }
+            }
+        }
+        for policy in &mut self.policies {
+            policy.frequency.select_governor(fas_rules.governor.as_deref());
+        }
 
         self.current_target_fps = *self.fps_gears.iter().reduce(|a, b| if a > b { a } else { b }).unwrap_or(&60.0);
         self.reset_runtime();
@@ -283,11 +296,7 @@ impl FasController {
         self.limits_checked_at = self.init_time;
         self.perf_index = self.cfg.perf_cold_boot;
         self.temp_threshold = fas_rules.core_temp_threshold;
-        self.apply_freqs();
-
-        if self.policies.is_empty() {
-            self.reset_all_freqs();
-        }
+        self.apply_freqs(false);
 
         info!("{}", t_with_args("fas-init-summary", &fluent_args!(
             "fps" => format!("{:.0}", self.current_target_fps),
@@ -300,6 +309,8 @@ impl FasController {
 
     /// 重置所有 policy 频率（退出游戏时调用）
     pub fn reset_all_freqs(&mut self) {
+        self.ceiling_feedback = Default::default();
+        self.applied_perf = None;
         self.restore.extend(self.policies.drain(..).map(|policy| policy.frequency));
         self.retry_restore();
         self.saved_perfmgr.retain(|(path, value)| {

@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use log::{info, warn, debug};
 use inotify::{Inotify, WatchMask};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, AtomicI32};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::error::Error;
 use std::process::Command;
 use std::sync::mpsc::Sender;
@@ -34,8 +34,6 @@ use super::config::{self, RulesConfig};
 
 // 缓存有效的 Cgroup 路径索引，避免每次循环都去探测无效路径
 static VALID_CGROUP_IDX: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-static CURRENT_PID: AtomicI32 = AtomicI32::new(0);
 
 // 获取系统已启用的输入法列表
 fn get_system_ime_packages() -> HashSet<String> {
@@ -73,18 +71,7 @@ fn get_system_ime_packages() -> HashSet<String> {
 }
 
 lazy_static::lazy_static! {
-    static ref CURRENT_PACKAGE: Arc<Mutex<String>> = Arc::new(Mutex::new("".to_string()));    
     static ref IME_BLOCKLIST: HashSet<String> = get_system_ime_packages();
-}
-
-pub fn get_current_pid() -> i32 {
-    CURRENT_PID.load(Ordering::Relaxed)
-}
-
-// 在检测到新包名时更新它
-fn set_current_package(pkg: &str, pid: i32) {
-    *CURRENT_PACKAGE.lock().unwrap() = pkg.to_string();
-    CURRENT_PID.store(pid, Ordering::Relaxed);
 }
 
 // ==================== [核心：纯 Cgroup 检测逻辑] ====================
@@ -232,6 +219,7 @@ pub fn app_detection_loop(
     
     let temp_sensor_path = utils::find_cpu_temp_path().unwrap_or_default();
     let mut last_package = String::new();
+    let mut last_pid = 0;
     let mut last_mode = String::new();
     let mut last_screen_state = true; 
     
@@ -267,10 +255,10 @@ pub fn app_detection_loop(
         let ignored_apps = config_snapshot.ignored_apps.clone();
 
         let (detected_pkg, detected_pid) = get_focused_app_from_cgroup(&ignored_apps)
-            .unwrap_or_else(|_| (last_package.clone(), get_current_pid()));
+            .unwrap_or_else(|_| (last_package.clone(), last_pid));
 
         let mut final_pkg = last_package.clone();
-        let mut final_pid = get_current_pid();
+        let mut final_pid = last_pid;
 
         // 无阻塞防抖逻辑
         if detected_pkg != last_package && !detected_pkg.is_empty() {
@@ -290,14 +278,10 @@ pub fn app_detection_loop(
             }
         }
 
-        let current_temp = if !temp_sensor_path.is_empty() {
-            utils::read_f64_from_file(&temp_sensor_path).unwrap_or(0.0) / 1000.0
-        } else { 0.0 };
-        
-        let pid_changed = final_pid != get_current_pid();
+        let pid_changed = final_pid != last_pid;
         if last_package != final_pkg || pid_changed || force_refresh {
             if !final_pkg.is_empty() {
-                set_current_package(&final_pkg, final_pid);
+                last_pid = final_pid;
                 // 使用已获取的 config_snapshot，不再重复加锁
                 let new_mode = determine_mode(&config_snapshot, &final_pkg);
 
@@ -305,6 +289,11 @@ pub fn app_detection_loop(
                 // 模式未变时不重发 ModeChange，避免 "balance -> balance" 冗余事件。
                 // CLG 按模式调频；FAS 同模式切换游戏也必须更新 PID 和应用配置。
                 if last_mode != new_mode || (new_mode == "fas" && (last_package != final_pkg || pid_changed)) {
+                    let current_temp = if new_mode == "fas" && !temp_sensor_path.is_empty() {
+                        utils::read_f64_from_file(&temp_sensor_path).unwrap_or(0.0) / 1000.0
+                    } else {
+                        0.0
+                    };
                     info!("{}", t_with_args("app-detect-mode-change-pkg", &fluent_args!("old" => last_mode.clone(), "new" => new_mode.as_str(), "pkg" => final_pkg.as_str())));
                     // ModeChange 事件现在携带 pid 字段
                     let _ = tx.send(DaemonEvent::ModeChange {

@@ -46,6 +46,7 @@ impl FasController {
         let old = self.current_target_fps;
         self.current_target_fps = new_fps;
         self.refresh_cached_values();
+        self.ceiling_feedback = Default::default();
         self.upgrade_confirm_frames = 0;
         self.downgrade_confirm_frames = 0;
         self.ema_actual_ms = 0.0;
@@ -58,21 +59,18 @@ impl FasController {
             let max_downgrade_perf = (new_fps / 144.0 + 0.30).clamp(0.45, 0.75);
             perf.min(max_downgrade_perf)
         };
-        self.perf_index = final_perf;
+        self.perf_index = final_perf.min(self.perf_index);
         self.gear_dampen_frames = dampen;
         self.downgrade_boost_active = false;
         self.downgrade_boost_remaining = 0;
         self.floor_stuck_frames = 0;
-        // 齿轮切换是重大状态变更，重置 util 偏移让 PID 从零开始适应新档位
-        self.target_fps_offset = 0.0;
-        self.util_sample_timer = std::time::Instant::now();
         // 齿轮切换后清除 jank 保护（新档位有自己的 perf 基线）
         self.post_jank_perf_floor = 0.0;
         self.post_jank_guard_frames = 0;
         info!("{}", t_with_args("fas-gear-switch", &fluent_args!(
             "old" => format!("{:.0}", old),
             "new" => format!("{:.0}", new_fps),
-            "perf" => format!("{:.2}", final_perf)
+            "perf" => format!("{:.2}", self.perf_index)
         )));
     }
 
@@ -80,7 +78,7 @@ impl FasController {
     //  Phase 3: 齿轮决策
     // ════════════════════════════════════════════════════════════
 
-    pub(super) fn evaluate_gear(&mut self, avg_fps: f32, recent30: f32) -> GearDecision {
+    pub(super) fn evaluate_gear(&mut self, avg_fps: f32, recent30: f32, raise_factor: f32) -> GearDecision {
         let tfps = self.current_target_fps;
 
         // ── 升档判断 ──
@@ -183,13 +181,17 @@ impl FasController {
                 } else if recent30 >= tfps - 5.0 {
                     self.cancel_boost();
                     self.downgrade_confirm_frames = 0;
-                } else if !self.downgrade_boost_active && self.downgrade_confirm_frames == 0 {
-                    let boost_inc = self.scaled_boost_inc();
+                } else if !self.downgrade_boost_active
+                    && self.downgrade_confirm_frames == 0
+                    && self.perf_index < 0.90
+                    && raise_factor > 0.0
+                {
+                    let boost_inc = (self.scaled_boost_inc() * raise_factor).min(0.90 - self.perf_index);
                     self.downgrade_boost_active = true;
                     let scaled_duration = scale_frames(self.cfg.downgrade_boost_duration, self.current_target_fps);
                     self.downgrade_boost_remaining = scaled_duration;
                     self.downgrade_boost_perf_saved = self.perf_index;
-                    self.perf_index = (self.perf_index + boost_inc).min(0.90);
+                    self.perf_index += boost_inc;
                     info!("{}", t_with_args("fas-downgrade-boost", &fluent_args!(
                         "avg" => format!("{:.1}", avg_fps),
                         "old" => format!("{:.2}", self.downgrade_boost_perf_saved),
@@ -201,7 +203,7 @@ impl FasController {
                     if self.downgrade_boost_remaining == 0 {
                         // Gradual decay instead of instant cliff restore
                         let blended = self.perf_index * 0.70 + self.downgrade_boost_perf_saved * 0.30;
-                        self.perf_index = blended.max(self.downgrade_boost_perf_saved);
+                        self.perf_index = blended.max(self.downgrade_boost_perf_saved).min(self.perf_index);
                         self.downgrade_boost_active = false;
                         self.downgrade_confirm_frames += 10;
                         info!("{}", t_with_args("fas-boost-expired", &fluent_args!(

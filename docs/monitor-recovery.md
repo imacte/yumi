@@ -4,10 +4,10 @@
 
 - 构建三个独立 ELF：`cpu`、`fps-ring`、`fps-perf`。CPU 不创建 FPS map。
 - `RING_BUF` 创建返回 `EINVAL`、`EOPNOTSUPP` 或 `ENOSYS` 时，尝试 PerfEventArray 后端；权限和内存错误保留完整错误链，不伪装成兼容性问题。
-- FPS 在事件缓冲区注册完成后才报告初始化成功；目标 PID 附加失败每 2 秒重试，切换 PID 清空采样基线。
+- 亮屏选中有效的 FAS 目标进程时才创建 FPS 探针和事件缓冲区。离开 FAS 或息屏时释放它们，等待新目标期间不进行 FPS 轮询。目标 PID 附加失败每 2 秒重试，切换目标清空采样基线。
 - libgui 探针按候选符号顺序附加：Android 16 及以下的 `Surface::queueBuffer(ANativeWindowBuffer*, int[, SurfaceQueueBufferOutput*])`、Android 16 回合并版本的 `sp<GraphicBuffer>&&` 重载、Android 17 的 `sp<GraphicBuffer>`/`sp<Fence>` 重载，最后回退到签名长期稳定的 `ANativeWindow` 入口 `hook_queueBuffer`。顺序不可调换：Android 16 上同时存在 17 的 `sp<Fence>` 重载但它不在渲染路径上，先试它会附加成功却收不到帧。每个候选失败输出完整错误，全部失败才上报附加失败。
 - RingBuf 和 perf 共用 16 字节事件布局（包含显式初始化的 padding）；perf 处理跨缓冲区边界、跨 CPU 时间排序、丢事件和 CPU 上下线。
-- 只发送新产生的帧间隔，不重放旧帧；CPU 样本保持 CPU ID 索引，前台负载采用最忙线程的完整累计快照差值。
+- 只发送新产生的帧间隔，不重放旧帧。CPU 样本保持 CPU ID 索引；FAS 接管后才累计线程运行时间并按前台 PID 采样最忙线程，CLG 和息屏模式仅使用每核负载。
 - CLG 在首个有效 CPU 样本到达后启动。FAS 还需要目标 PID 的有效帧。超过 2 秒无有效样本，或监控上报退出时，释放相关调频控制。
 - 控制器交接时先恢复接管前的 governor 和频率上下限，恢复失败时保留快照并重试。FAS 退出时也尝试恢复 perfmgr 设置。
 - 初始化日志输出内核版本、页大小、memlock 设置失败的 errno；监控错误输出完整原因链。频率日志统一使用 kHz。
@@ -37,7 +37,7 @@ cargo test -p yumi --bin yumi --locked
 
 1. 在已知支持 RingBuf 的设备启动：CPU 与 FPS 分别成功初始化，日志注明 RingBuf。
 2. 在不支持 RingBuf、但支持 perf/uprobes 的设备启动：记录创建 RingBuf 的具体 errno，随后注明 PerfEventArray；CPU 不出现 RING_BUF 错误。
-3. 启动时无前台 PID，随后打开应用：能够附加并持续收到新帧；附加失败后同一 PID 可以再次尝试。
+3. 在普通 CLG 模式启动，然后打开设为 FAS 的应用：仅在切换后初始化 FPS 后端、附加并持续收到新帧。退出 FAS 后核对日志中探针和缓冲区已释放。附加失败后同一 PID 可以再次尝试。
 4. 连续切换游戏、重启同包名进程、息屏/亮屏：PID、应用配置和频率控制器同步切换。
 5. 停止渲染超过 2 秒：FAS 释放控制，不继续产生缓存帧事件。恢复渲染后重新建立基线并启动。
 6. 注入 CPU map 读取失败或停止 CPU 样本：CLG 与依赖 CPU 数据的 FAS 释放控制；核对各 policy 的 governor、scaling_min_freq、scaling_max_freq 与接管前快照一致。

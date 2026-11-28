@@ -17,12 +17,13 @@
 
 use crate::fas_types::{FasRulesConfig, PerAppProfile};
 use crate::scheduler::cpufreq::PolicyFrequency;
-use std::time::Instant;
-use log::{info, warn};
+use std::time::{Duration, Instant};
+use log::{debug, info};
 
 use crate::i18n::t_with_args;
 use crate::fluent_args;
 
+use super::ceiling_feedback::CeilingFeedback;
 use super::fps_window::FpsWindow;
 use super::pid::{PidController, fps_norm};
 use super::policy_controller::PolicyController;
@@ -31,7 +32,7 @@ use super::policy_controller::PolicyController;
 //  FasController — 主控制器
 //
 //  帧率档位匹配 + PID 控制
-//  CPU 负载集成: core_utils 参与频率分配
+//  CPU 负载集成: 使用前台最忙线程的利用率
 // ════════════════════════════════════════════════════════════════
 
 pub struct FasController {
@@ -43,6 +44,8 @@ pub struct FasController {
     pub(super) fps_gears: Vec<f32>,
     pub(super) current_target_fps: f32,
     pub(super) perf_index: f32,
+    pub(super) applied_perf: Option<f32>,
+    pub(super) ceiling_feedback: CeilingFeedback,
     pub(super) ema_actual_ms: f32,
 
     pub(super) policies: Vec<PolicyController>,
@@ -50,7 +53,7 @@ pub struct FasController {
     pub(super) saved_perfmgr: Vec<(String, String)>,
 
     pub(super) fps_window: FpsWindow,
-    pub(super) log_counter: u32,
+    pub(super) last_heartbeat_log: Instant,
     pub(super) consecutive_normal_frames: u32,
 
     // 加载
@@ -94,8 +97,7 @@ pub struct FasController {
     pub(super) temp_threshold: f64,
 
     // [新] CPU 负载数据 — 由 SystemLoadUpdate 事件更新
-    pub(super) foreground_max_util: f32,
-    pub(super) core_utils: Vec<f32>,
+    foreground_load: Option<(f32, Instant)>,
 
     // 当前游戏包名
     pub(super) current_package: String,
@@ -105,20 +107,11 @@ pub struct FasController {
     // perf 地板死锁连续帧计数
     pub(super) floor_stuck_frames: u32,
 
-    // util_cap EMA 平滑值，防止 200ms 采样周期的滞后数据造成断崖
-    pub(super) ema_fg_util: f32,
-
     // [Jank 恢复保护] crit/heavy 后的 perf 最低值保护
     // 防止恢复帧到来后 PID 在 2-3 帧内将 perf 从 1.0 衰减到 floor，
     // 导致后续帧频率不足再次 jank 形成连锁掉帧
     pub(super) post_jank_perf_floor: f32,
     pub(super) post_jank_guard_frames: u32,
-
-    // [动态 PID] 基于 CPU 利用率的 target_fps 偏移
-    // 范围 [-3.0, 0.0]：当 CPU 利用率持续偏低时逐步降低有效 target_fps，
-    // 让 PID 少给频率，节省功耗；利用率回升时逐步恢复
-    pub(super) target_fps_offset: f32,
-    pub(super) util_sample_timer: Instant,
 }
 
 impl FasController {
@@ -132,6 +125,8 @@ impl FasController {
         Self {
             fps_margin: 3.0,
             perf_index: cfg.perf_init,
+            applied_perf: None,
+            ceiling_feedback: CeilingFeedback::default(),
             pid: pid_ctrl,
             fps_gears: cfg.fps_gears.clone(),
             current_target_fps: 60.0,
@@ -140,7 +135,7 @@ impl FasController {
             restore: Vec::new(),
             saved_perfmgr: Vec::new(),
             fps_window: FpsWindow::new(),
-            log_counter: 0,
+            last_heartbeat_log: Instant::now(),
             consecutive_normal_frames: 0,
             is_loading: false,
             loading_frames: 0,
@@ -168,16 +163,12 @@ impl FasController {
             cached_ema_budget: 17.54,
             current_temperature: 0.0,
             temp_threshold: 0.0,
-            foreground_max_util: 0.0,
-            core_utils: Vec::new(),
+            foreground_load: None,
             current_package: String::new(),
             active_profile: None,
             floor_stuck_frames: 0,
-            ema_fg_util: 0.0,
             post_jank_perf_floor: 0.0,
             post_jank_guard_frames: 0,
-            target_fps_offset: 0.0,
-            util_sample_timer: Instant::now(),
             cfg,
         }
     }
@@ -186,23 +177,15 @@ impl FasController {
     //  CPU 负载接口 (来自 SystemLoadUpdate 事件)
     // ════════════════════════════════════════════════════════════
 
-    /// 更新前台最重线程的 CPU 利用率
-    pub fn update_cpu_util(&mut self, fg_util: f32) {
-        self.foreground_max_util = fg_util;
-        // EMA smooth fg_util to prevent 200ms sampling lag causing cliff drops
-        if self.ema_fg_util <= 0.001 {
-            self.ema_fg_util = fg_util;
-        } else {
-            // Rise fast (alpha=0.4), fall slow (alpha=0.15) to prevent transient lows from killing freq
-            let alpha = if fg_util > self.ema_fg_util { 0.40 } else { 0.15 };
-            self.ema_fg_util = self.ema_fg_util * (1.0 - alpha) + fg_util * alpha;
-        }
+    pub fn update_cpu_util(&mut self, utilization: f32, sampled_at: Instant) {
+        self.foreground_load = Some((utilization, sampled_at));
     }
 
-    /// 更新各核心利用率快照
-    pub fn update_core_utils(&mut self, utils: &[f32]) {
-        self.core_utils.clear();
-        self.core_utils.extend_from_slice(utils);
+    pub(super) fn foreground_util(&self, now: Instant) -> Option<f32> {
+        let (utilization, sampled_at) = self.foreground_load?;
+        // CPU 监控每 200 ms 采样一次，失去新样本时回到纯帧时间判断。
+        let age = now.checked_duration_since(sampled_at)?;
+        (age <= Duration::from_millis(500)).then_some(utilization)
     }
 
     // ════════════════════════════════════════════════════════════
@@ -223,7 +206,7 @@ impl FasController {
     pub(super) fn effective_perf_floor(&self) -> f32 {
         let base = self.cfg.perf_floor;
         let fps_bonus = ((self.current_target_fps - 60.0).max(0.0) * 0.004).min(0.25);
-        (base + fps_bonus).min(0.45)
+        (base + fps_bonus).min(0.45).max(base)
     }
 
     /// 获取有效 perf_ceil
@@ -257,38 +240,6 @@ impl FasController {
         self.pid.adapt_to_target_fps(self.current_target_fps);
     }
 
-    /// 基于 CPU 利用率动态偏移 target_fps
-    ///
-    /// 每秒采样一次 ema_fg_util：
-    ///   util ≤ 0.10 → 重置偏移 (可能在菜单/暂停画面)
-    ///   util ≤ 0.55 → 逐步降低 target (-0.1/s)，最多 -3fps
-    ///   util ≥ 0.65 → 逐步恢复 (+0.1/s) 至 0
-    ///
-    /// 效果：GPU bound 场景自动放宽帧率目标，减少无效拉频
-    pub(super) fn adjust_target_for_util(&mut self) {
-        if self.util_sample_timer.elapsed().as_millis() < 1000 { return; }
-        self.util_sample_timer = Instant::now();
-
-        // jank_cooldown 期间禁止降低 target，只允许恢复
-        // 防止刚从团战卡顿恢复，util 还没爬满就又把目标降下去
-        let allow_decrease = self.jank_cooldown == 0 && self.jank_streak == 0;
-
-        let util = self.ema_fg_util;
-        if util <= 0.10 {
-            self.target_fps_offset = 0.0;
-        } else if util <= 0.55 && allow_decrease {
-            self.target_fps_offset = (self.target_fps_offset - 0.1).max(-3.0);
-        } else if util >= 0.65 {
-            self.target_fps_offset = (self.target_fps_offset + 0.1).min(0.0);
-        }
-    }
-
-    /// 获取经过 util 偏移后的有效 target_fps
-    #[inline]
-    pub(super) fn effective_target_fps(&self) -> f32 {
-        (self.current_target_fps + self.target_fps_offset).max(10.0)
-    }
-
     // ════════════════════════════════════════════════════════════
     //  公共接口：游戏生命周期
     // ════════════════════════════════════════════════════════════
@@ -315,7 +266,7 @@ impl FasController {
                 "target" => format!("{:.0}", self.current_target_fps)
             )));
         } else {
-            warn!("{}", t_with_args("fas-no-profile", &fluent_args!(
+            debug!("{}", t_with_args("fas-no-profile", &fluent_args!(
                 "pkg" => package,
                 "gears" => format!("{:?}", self.fps_gears)
             )));
@@ -327,10 +278,7 @@ impl FasController {
     pub fn clear_game(&mut self) {
         self.current_package.clear();
         self.active_profile = None;
-        self.foreground_max_util = 0.0;
-        self.ema_fg_util = 0.0;
-        self.core_utils.clear();
-        self.target_fps_offset = 0.0;
+        self.foreground_load = None;
         // 恢复全局 margin 和 gears
         self.fps_margin = self.cfg.fps_margin;
         self.fps_gears = self.cfg.fps_gears.clone();
@@ -340,14 +288,16 @@ impl FasController {
     pub fn set_temp_threshold(&mut self, thresh: f64) { self.temp_threshold = thresh; }
 
     pub(super) fn reset_runtime(&mut self) {
+        self.ceiling_feedback = CeilingFeedback::default();
         let floor = self.effective_perf_floor();
         let ceil = self.effective_perf_ceil();
         // effective floor 上限 0.45 可能超过低 perf_ceil 配置，min 保证 clamp 边界合法
         self.perf_index = self.cfg.perf_init.clamp(floor.min(ceil), ceil);
         self.ema_actual_ms = 0.0;
+        self.foreground_load = None;
         self.pid.reset();
         self.fps_window.clear();
-        self.log_counter = 0;
+        self.last_heartbeat_log = Instant::now();
         self.consecutive_normal_frames = 0;
         self.is_loading = false;
         self.loading_frames = 0;
@@ -368,10 +318,7 @@ impl FasController {
         self.jank_streak = 0;
         self.freq_force_counter = 0;
         self.floor_stuck_frames = 0;
-        self.ema_fg_util = 0.0;
         self.post_jank_perf_floor = 0.0;
         self.post_jank_guard_frames = 0;
-        self.target_fps_offset = 0.0;
-        self.util_sample_timer = Instant::now();
     }
 }

@@ -68,9 +68,11 @@ const editingFrequencySteps = computed(() => isFrequencyStepsPath(editingKeyPath
 const validFrequencySteps = computed(() => /^\d+$/.test(editingValue.value)
   && isFrequencySteps(Number(editingValue.value)));
 
-const withFrequencySettings = (config: any, defaultSteps: number) => ({
+const withFrequencySettings = (config: any, defaultSteps: number, defaultGovernor = 'system') => ({
   ...config,
-  governor: typeof config?.governor === 'string' ? config.governor.trim() || 'system' : 'system',
+  governor: config?.governor === undefined
+    ? defaultGovernor
+    : typeof config.governor === 'string' ? config.governor.trim() || 'system' : 'system',
   freq_range_steps_below: isFrequencySteps(config?.freq_range_steps_below)
     ? config.freq_range_steps_below
     : defaultSteps
@@ -79,7 +81,7 @@ const withFrequencySettings = (config: any, defaultSteps: number) => ({
 const displayedData = computed(() => {
   const data = { ...currentData.value };
   if (activeTab.value === 'rules') {
-    data.fas_rules = withFrequencySettings(data.fas_rules, 1);
+    data.fas_rules = withFrequencySettings(data.fas_rules, 1, 'schedutil');
   } else {
     for (const mode of modeActions.value) {
       const config = data[mode.modeKey];

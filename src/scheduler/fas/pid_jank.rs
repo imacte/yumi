@@ -23,6 +23,17 @@ use crate::fluent_args;
 use super::pid::scale_frames;
 use super::FasController;
 
+pub(super) fn upper_increase_factor(actual_ms: f32, budget_ms: f32, util: Option<f32>) -> f32 {
+    if actual_ms <= budget_ms {
+        return 0.0;
+    }
+
+    // 有新样本时按 CPU 压力决定升幅。缺少样本时允许帧时间独立触发恢复。
+    const LOW_UTIL: f32 = 0.30;
+    const HIGH_UTIL: f32 = 0.65;
+    util.map_or(1.0, |util| ((util - LOW_UTIL) / (HIGH_UTIL - LOW_UTIL)).clamp(0.0, 1.0))
+}
+
 impl FasController {
     pub(super) fn cancel_boost(&mut self) {
         if self.downgrade_boost_active {
@@ -41,18 +52,15 @@ impl FasController {
     //  Phase 4: PID + Jank
     // ════════════════════════════════════════════════════════════
 
-    pub(super) fn update_pid_and_jank(&mut self, actual_ms: f32) -> &'static str {
+    pub(super) fn update_pid_and_jank(&mut self, actual_ms: f32, raise_factor: f32) -> &'static str {
         let norm = self.cached_norm;
         let damped = self.gear_dampen_frames > 0;
-        let floor = self.effective_perf_floor();
         let ceil = self.effective_perf_ceil();
-
-        // [动态 PID] 使用 util 偏移后的有效 target 计算 budget
-        // 齿轮判断仍用原始 target_fps，但 PID 控制用偏移后的目标
-        // 这样 GPU bound 场景下 PID 的 error 更小，输出更保守
-        let eff_target = self.effective_target_fps();
-        let budget_ms = 1000.0 / eff_target.max(1.0);
-        let ema_budget = 1000.0 / (eff_target - self.fps_margin).max(1.0);
+        let floor = self.effective_perf_floor().min(ceil);
+        let ceil = if damped { self.cfg.damped_perf_cap.clamp(floor, ceil) } else { ceil };
+        let budget_ms = self.cached_budget_ms;
+        let ema_budget = self.cached_ema_budget;
+        let late = actual_ms > ema_budget;
 
         let ema_err = ema_budget - self.ema_actual_ms;
         let inst_err = budget_ms - actual_ms;
@@ -64,6 +72,7 @@ impl FasController {
         let jank_scale = norm;
 
         let mut act;
+        let mut jank_guard: Option<(f32, f32, u32)> = None;
 
         if inst_err < -crit_ms {
             self.jank_streak += 1;
@@ -74,11 +83,6 @@ impl FasController {
             act = "crit";
             self.consecutive_normal_frames = 0;
             self.jank_cooldown = scale_frames(self.cfg.jank_cooldown_frames * 3, self.current_target_fps);
-            // 紧急避险：Jank 发生时立刻重置 util 偏移，
-            // 恢复严格的 target_fps 目标，避免 PID 在团战突发时还在"偷懒"
-            self.target_fps_offset = 0.0;
-            self.util_sample_timer = std::time::Instant::now(); // 防止下次 tick 立刻重新降低
-
             // [紧急跳频] 超大帧 (>50ms, 即掉了 6+ 个 120fps vsync) 直接跳到较高 perf，
             // 不走渐进式爬升，因为按 max_inc ≈ 0.09/帧 从 floor=0.40 爬到 0.70 需要 3-4 帧，
             // 在 120fps 下意味着 25-33ms 的额外卡顿窗口。
@@ -86,16 +90,8 @@ impl FasController {
                 self.perf_index = 0.70;
             }
 
-            // [Jank 恢复保护] 设置 post-jank perf 地板：
-            // crit 后 PID 会在恢复帧 (error 变正) 立刻走 pid-decay，
-            // 原版 3 帧内 1.0→0.35，频率断崖导致后续帧再次 jank。
-            // 保护期内 perf 不会低于此值，给出平滑衰减窗口。
-            let guard_perf = (self.perf_index * 0.55).max(0.50);
-            if guard_perf > self.post_jank_perf_floor {
-                self.post_jank_perf_floor = guard_perf;
-            }
-            self.post_jank_guard_frames = scale_frames(60, self.current_target_fps);
-        } else if ema_err < -heavy_ms {
+            jank_guard = Some((0.55, 0.50, scale_frames(60, self.current_target_fps)));
+        } else if late && ema_err < -heavy_ms {
             self.jank_streak += 1;
             let streak_m = (1.0 - (-0.35 * self.jank_streak as f32).exp()).clamp(0.30, 0.70);
             let fps_urgency = (self.current_target_fps / 60.0).sqrt().clamp(1.0, 1.4);
@@ -106,107 +102,64 @@ impl FasController {
             let fps_cd_scale = (self.current_target_fps / 60.0).clamp(1.0, 2.5);
             self.jank_cooldown = self.jank_cooldown.max(
                 (scale_frames(self.cfg.jank_cooldown_frames, self.current_target_fps) as f32 * fps_cd_scale) as u32);
-            // heavy jank 也重置偏移，但只在偏移较大时才强制重置
-            if self.target_fps_offset < -1.0 {
-                self.target_fps_offset = 0.0;
-                self.util_sample_timer = std::time::Instant::now();
-            }
-
-            // [Jank 恢复保护] heavy 也设置保护地板，但比 crit 保守一些
-            let guard_perf = (self.perf_index * 0.50).max(0.45);
-            if guard_perf > self.post_jank_perf_floor {
-                self.post_jank_perf_floor = guard_perf;
-            }
-            self.post_jank_guard_frames = self.post_jank_guard_frames.max(
-                scale_frames(30, self.current_target_fps));
+            jank_guard = Some((0.50, 0.45, scale_frames(30, self.current_target_fps)));
         } else {
             self.jank_streak = 0;
-            self.consecutive_normal_frames += 1;
-            // jank_cooldown 期间传入 0.0 让 util_gain=1.0，
-            // 确保从卡顿恢复的过渡期 PID 全力拉频，不被旧的低 util 数据拖后腿
-            let pid_util = if self.jank_cooldown > 0 { 0.0 } else { self.ema_fg_util };
-            let raw = self.pid.compute(ema_err, inst_err, norm, pid_util);
-            if raw > 0.0 {
+            if late {
+                self.consecutive_normal_frames = 0;
+            } else {
+                self.consecutive_normal_frames += 1;
+            }
+            let raw = self.pid.compute(ema_err, inst_err, norm, raise_factor > 0.0);
+            if raw > 0.0 && !late {
                 let d = if self.downgrade_boost_active { 0.0 } else { 1.0 };
                 let floor_guard = if self.perf_index < floor + 0.15 { 0.3 } else { 1.0 };
-                // 目标分裂安全护栏：
-                // 当 target_fps_offset < 0 时，PID 的 effective target 低于齿轮的 raw target。
-                // 如果实际 fps 低于 raw target，PID 不应该认为"任务完成"而激进衰减，
-                // 否则齿轮看到 perf_index 过低会产生假升档/震荡。
-                // 此时把衰减力度降到 30%，让 perf 缓慢下降而非断崖。
-                let avg = self.fps_window.mean();
-                let split_guard = if self.target_fps_offset < -0.5
-                    && avg < self.current_target_fps - 1.0
-                    && avg > self.effective_target_fps() - 1.0
-                { 0.3 } else { 1.0 };
-                self.perf_index -= raw * d * norm * floor_guard * split_guard;
+                self.perf_index -= raw * d * norm * floor_guard;
                 act = "pid-decay";
-            } else {
-                // jank_cooldown 期间 PID 增频力度大幅衰减 (0.25)，
-                // 防止恢复帧到来后 perf 在 2-3 帧内从高位断崖回落。
-                // 原值 0.70 太激进，日志显示 crit 后 P 从 1.0 → 0.35 仅需 3 帧。
+            } else if raw < 0.0 && raise_factor > 0.0 {
+                // 冷却期内限制常规 PID 升幅，给严重卡顿处理留出恢复时间。
                 let jd = if self.jank_cooldown > 0 { 0.25 } else { 1.0 };
                 let bd = if self.downgrade_boost_active { 0.0 } else { 1.0 };
                 let dd = if damped { 0.5 } else { 1.0 };
                 self.perf_index += (-raw) * jd * bd * dd * norm;
                 act = "pid-inc";
+            } else {
+                act = "hold";
             }
         }
 
         // 紧急兜底
-        let avg = self.fps_window.mean();
-        if self.fps_window.count() >= 10
-            && avg > 3.0
-            && avg < self.current_target_fps * 0.65
+        if raise_factor > 0.0
+            && self.fps_window.count() >= 10
+            && self.ema_actual_ms > budget_ms / 0.65
             && self.perf_index < 0.50
             && !self.is_loading
             && self.init_time.elapsed().as_millis() > self.cfg.cold_boot_ms as u128
         {
-            let deficit_ratio = 1.0 - (avg / self.current_target_fps.max(1.0));
+            let deficit_ratio = 1.0 - budget_ms / self.ema_actual_ms;
             let emergency_inc = (0.06 * deficit_ratio * norm).clamp(0.02, 0.10);
             self.perf_index += emergency_inc;
             act = "emergency-inc";
         }
 
-        // perf_floor 长期死锁检测
-        if self.perf_index <= floor + 0.01
-            && avg > 3.0
-            && avg < self.current_target_fps * 0.50
+        // 持续慢帧且有提频依据时，允许跳出性能地板。
+        let stuck_threshold = (self.current_target_fps * 2.0) as u32;
+        if raise_factor > 0.0
+            && old_perf <= floor + 0.01
+            && self.ema_actual_ms > budget_ms * 1.5
         {
             self.floor_stuck_frames += 1;
-            let stuck_threshold = (self.current_target_fps * 2.0) as u32;
             if self.floor_stuck_frames >= stuck_threshold {
-                let old = self.perf_index;
-                self.perf_index = self.cfg.perf_cold_boot;
+                self.perf_index = self.perf_index.max(self.cfg.perf_cold_boot);
                 self.pid.reset();
                 self.floor_stuck_frames = 0;
                 act = "floor-rescue";
-                info!("{}", t_with_args("fas-floor-rescue", &fluent_args!(
-                    "frames" => stuck_threshold.to_string(),
-                    "old" => format!("{:.2}", old),
-                    "avg" => format!("{:.1}", avg),
-                    "new" => format!("{:.2}", self.perf_index)
-                )));
             }
         } else {
             self.floor_stuck_frames = 0;
         }
 
-        // [Jank 恢复保护] 在保护期内抬高 perf 下限，防止断崖衰减
-        let effective_floor = if self.post_jank_guard_frames > 0 {
-            self.post_jank_guard_frames -= 1;
-            // 保护地板随时间线性衰减到 base floor，提供平滑过渡
-            let guard_ratio = self.post_jank_guard_frames as f32
-                / scale_frames(60, self.current_target_fps).max(1) as f32;
-            let decaying_guard = floor + (self.post_jank_perf_floor - floor) * guard_ratio;
-            floor.max(decaying_guard)
-        } else {
-            floor
-        };
-
-        // Clamp (使用场景 override 的范围 + jank 保护地板)
-        // effective floor 上限 0.45 可能超过低 perf_ceil 配置，min 保证 clamp 边界合法
-        self.perf_index = self.perf_index.clamp(effective_floor.min(ceil), ceil);
+        self.perf_index = self.perf_index.clamp(floor, ceil);
         // base * (fps/60)^0.3，高刷时允许更大的单帧增量。
         let scale = (self.current_target_fps / 60.0).powf(0.3).clamp(0.8, 1.8);
         // crit 和 emergency 不受常规 max_inc 限制，允许单帧大幅拉升
@@ -224,10 +177,87 @@ impl FasController {
         if act != "floor-rescue" && self.perf_index > old_perf + max_inc {
             self.perf_index = old_perf + max_inc;
         }
-        if damped && self.perf_index > self.cfg.damped_perf_cap {
-            self.perf_index = self.cfg.damped_perf_cap;
+        if self.perf_index > old_perf {
+            self.perf_index = old_perf + (self.perf_index - old_perf) * raise_factor;
+        }
+        self.perf_index = self.perf_index.max(floor);
+
+        if let Some((ratio, minimum, frames)) = jank_guard
+            && raise_factor > 0.0 && self.perf_index > old_perf
+        {
+            let guard = (self.perf_index * ratio).clamp(minimum.min(self.perf_index), self.perf_index);
+            self.post_jank_perf_floor = self.post_jank_perf_floor.max(guard);
+            self.post_jank_guard_frames = self.post_jank_guard_frames.max(frames);
+        }
+        if self.post_jank_guard_frames > 0 {
+            self.post_jank_guard_frames -= 1;
+            let guard_ratio = (self.post_jank_guard_frames as f32
+                / scale_frames(60, self.current_target_fps).max(1) as f32).min(1.0);
+            let guard = floor + (self.post_jank_perf_floor - floor) * guard_ratio;
+            // 恢复地板只限制回落，不能单独驱动再次升频。
+            self.perf_index = self.perf_index.max(guard.min(old_perf).min(ceil));
+            if self.post_jank_guard_frames == 0 {
+                self.post_jank_perf_floor = 0.0;
+            }
+        }
+
+        if act == "floor-rescue" {
+            info!("{}", t_with_args("fas-floor-rescue", &fluent_args!(
+                "frames" => stuck_threshold.to_string(),
+                "old" => format!("{:.2}", old_perf),
+                "avg" => format!("{:.1}", self.fps_window.mean()),
+                "new" => format!("{:.2}", self.perf_index)
+            )));
         }
 
         act
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FasController, upper_increase_factor};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn upper_limit_requires_a_late_frame_and_scales_with_cpu_load() {
+        let budget_ms = 17.5;
+        assert_eq!(upper_increase_factor(16.0, budget_ms, Some(1.0)), 0.0);
+        assert_eq!(upper_increase_factor(25.0, budget_ms, Some(0.0)), 0.0);
+        assert!(upper_increase_factor(25.0, budget_ms, Some(0.45)) > 0.0);
+        assert!(upper_increase_factor(25.0, budget_ms, Some(0.45)) < 1.0);
+        assert_eq!(upper_increase_factor(25.0, budget_ms, Some(0.80)), 1.0);
+        assert_eq!(upper_increase_factor(25.0, budget_ms, None), 1.0);
+    }
+
+    #[test]
+    fn stale_cpu_load_cannot_suppress_an_upper_limit_increase() {
+        let mut controller = FasController::new();
+        let sampled_at = Instant::now();
+        controller.update_cpu_util(0.0, sampled_at);
+        assert_eq!(controller.foreground_util(sampled_at), Some(0.0));
+        assert_eq!(controller.foreground_util(sampled_at + Duration::from_millis(501)), None);
+    }
+
+    #[test]
+    fn critical_frame_with_low_cpu_keeps_the_upper_limit() {
+        let mut controller = FasController::new();
+        controller.perf_index = 0.35;
+        assert_eq!(controller.update_pid_and_jank(70.0, 0.0), "crit");
+        assert_eq!(controller.perf_index, 0.35);
+        assert_eq!(controller.post_jank_guard_frames, 0);
+        assert_eq!(controller.update_pid_and_jank(70.0, 1.0), "crit");
+        assert!(controller.perf_index > 0.35);
+        assert!(controller.perf_index <= controller.cfg.perf_ceil);
+    }
+
+    #[test]
+    fn downgrade_confirmation_advances_when_cpu_load_blocks_a_boost() {
+        let mut controller = FasController::new();
+        let before = controller.perf_index;
+        controller.evaluate_gear(40.0, 40.0, 0.0);
+        assert_eq!(controller.perf_index, before);
+        assert!(!controller.downgrade_boost_active);
+        assert_eq!(controller.downgrade_confirm_frames, 1);
     }
 }

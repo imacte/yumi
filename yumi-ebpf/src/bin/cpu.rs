@@ -19,7 +19,7 @@
 use aya_ebpf::{
     helpers::bpf_ktime_get_ns,
     macros::{map, tracepoint},
-    maps::{LruHashMap, PerCpuArray},
+    maps::{Array, LruHashMap, PerCpuArray},
     programs::TracePointContext,
 };
 // sched_switch 参数布局 (offset → field)
@@ -53,6 +53,10 @@ static CORE_CURRENT_TID: PerCpuArray<u32> = PerCpuArray::with_max_entries(1, 0);
 /// 线程级运行时间 (TID → ns)
 #[map]
 static THREAD_RUN_TIME: LruHashMap<u32, u64> = LruHashMap::with_max_entries(32768, 0);
+
+/// 仅在 FAS 消费线程负载时开启 LRU 更新，默认关闭。
+#[map]
+static TRACK_THREADS: Array<u32> = Array::with_max_entries(1, 0);
 
 const ZERO_KEY: u32 = 0;
 const NS_10_SEC: u64 = 10_000_000_000;
@@ -92,8 +96,9 @@ fn try_handle_sched_switch(ctx: &TracePointContext) -> Result<u32, i64> {
                     }
                 }
 
-                // 线程级累计
-                add_to_hash(&THREAD_RUN_TIME, prev_tid as u32, delta);
+                if TRACK_THREADS.get(ZERO_KEY).copied() == Some(1) {
+                    add_to_hash(&THREAD_RUN_TIME, prev_tid as u32, delta);
+                }
             }
         }
     }

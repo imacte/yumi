@@ -99,7 +99,7 @@ yumi 提供五种性能模式：
 
 CLG 基于 eBPF 采集的 CPU 利用率，结合 EMA 平滑、升降频速率限制和 headroom 因子计算每个簇的频率上限。在 WebUI 的「详细配置」中，各 CLG 模式和 FAS 可分别设置「频率下探档数」（`freq_range_steps_below`）。CLG 默认最多下探两档，FAS 默认一档。填 0 只使用目标频点，实际下探幅度受各簇可用档位和性能地板限制。极速模式的默认地板与上限相同，因此只有最高一档可用。
 
-在 WebUI 的「详细配置」中，可以为每个 CLG 模式和 FAS 分别选择 CPU 调速器。YAML 配置项为 `config.yaml` 中各模式的 `cpu_load_governor.governor` 和 `rules.yaml` 中的 `fas_rules.governor`。默认 `system` 沿用接管前的调速器。设备支持 `schedutil` 时可以用它在区间内随负载调频，`performance` 则会请求区间上限。
+在 WebUI 的「详细配置」中，可以为每个 CLG 模式和 FAS 分别选择 CPU 调速器。YAML 配置项为 `config.yaml` 中各模式的 `cpu_load_governor.governor` 和 `rules.yaml` 中的 `fas_rules.governor`。CLG 默认沿用接管前的调速器。FAS 默认请求 `schedutil`，由内核在区间内按负载选频。设备不支持时沿用原调速器。显式选择 `system` 也会沿用系统调速器。
 
 息屏时，系统自动进入 **Doze 模式**，CLG 被重新配置为极致省电参数（性能上限锁死 40%、升频极迟钝、瞬间降频），大幅降低待机功耗。
 
@@ -153,8 +153,8 @@ FAS (Frame Aware Scheduling) 是 yumi 内置的帧感知动态调频引擎，专
 
 FAS 引擎维护一个 **perf_index**（性能指数，范围 0.0~1.0），并通过 PID 控制器根据帧时间的实时反馈来调整它：
 
-  * **帧时间超出预算** → PID 输出为负 → perf_index 上升 → CPU 频率提高
-  * **帧时间满足预算** → PID 输出为正 → perf_index 缓慢下降 → CPU 频率降低
+  * **帧时间超出预算** → FAS 结合最新的前台 CPU 负载判断上限升幅
+  * **帧时间满足预算** → FAS 可以逐步降低区间，由内核调速器在区间内选频
   * **perf_index 通过 capacity_weight 映射到各核心簇的实际频率档位**
 
 PID 控制器使用三个可配置的系数（kp、ki、kd）分别控制比例、积分和微分响应，其中积分项带有泄漏机制防止饱和，微分项使用低通滤波抑制噪声。
@@ -162,7 +162,8 @@ PID 控制器使用三个可配置的系数（kp、ki、kd）分别控制比例�
 #### 核心机制
 
   * **自动帧率档位切换**: 支持多档位帧率（如 30/60/90/120/144 fps），根据实际渲染能力自动升降档。降档前会先尝试 boost 提频确认是否真的需要降档，避免误降。支持低 perf 稳帧升档和极端帧率原生档位检测。
-  * **CPU 负载辅助调频**: 利用 eBPF 采集的前台最重线程利用率（EMA 平滑），对 perf_index 进行 util_cap 软封顶，防止频率虚高空转。
+  * **CPU 负载辅助调频**：逐帧帧时间超出预算时，最近一次前台最忙线程的利用率决定上限升幅。低负载时保持上限，高负载时允许完整响应。采样缺失或过期时按帧时间判断。
+  * **上限升幅验证**：写入更高上限后观察新帧。如果帧时间还超出预算，且平均改善不足 5%，撤回本次升幅，间隔 2 秒再试。
   * **自动容量权重探测**: 运行时读取各核心簇的 `cpu_capacity`，自动计算 capacity_weight（大核权重更高），无需手动配置核心架构。
   * **per-app 配置**: 支持为每个游戏单独配置帧率档位列表和帧率余量，运行时动态匹配最近的档位。
   * **加载场景检测**: 自动识别游戏加载画面（持续重帧），进入加载状态后锁定中高频率，加载结束后带保护地恢复正常调度。
@@ -178,7 +179,7 @@ FAS 的参数通过 `rules.yaml` 中的 `fas_rules` 节进行配置：
 
 ```yaml
 fas_rules:
-  governor: system
+  governor: schedutil
   freq_range_steps_below: 1
   fps_gears: [30.0, 60.0, 90.0, 120.0, 144.0]
   fps_margin: 3.0
@@ -257,7 +258,6 @@ fas_rules:
 | `post_loading_perf` | float | 0.65 | 加载结束后的 perf_index。 |
 | `core_temp_threshold` | float | 0.0 | 温度降频阈值（℃），0 = 禁用。 |
 | `core_temp_throttle_perf` | float | 0.70 | 温度降频时的 perf 上限。 |
-| `util_cap_divisor` | float | 0.45 | CPU 负载辅助调频的除数（越小越激进地限频）。 |
 | `upgrade_confirm_frames` | int | 60 | 升档确认帧数，连续 N 帧达标才执行升档。 |
 | `downgrade_confirm_frames` | int | 90 | 降档确认帧数，连续 N 帧不达标才执行降档。 |
 | `upgrade_cooldown_after_downgrade` | int | 90 | 降档后升档冷却帧数，防止档位震荡。 |
@@ -551,7 +551,7 @@ yumi 使用两个 eBPF 探针进行内核级数据采集：
 
   * 检查 `rules.yaml` 中的 `fps_gears` 是否包含目标帧率。
   * 适当增大 `fps_margin` 可提供更多余量，减少边界波动。
-  * 查看日志中的 FAS 心跳信息（每 30 帧输出一次），确认调度状态是否正常。
+  * 将日志级别设为 DEBUG，查看 FAS 接管期间最多每秒一条的心跳信息，确认调度状态。
   * 若频率被温控覆盖，日志中会出现 "freq mismatch" 提示，属正常校验恢复行为。
   * 尝试为该游戏配置 `per_app_profiles` 中的专属参数。
 

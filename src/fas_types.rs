@@ -102,7 +102,7 @@ pub struct PerAppProfile {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct FasRulesConfig {
-    #[serde(default)]
+    #[serde(default = "default_fas_governor")]
     pub governor: Option<String>,
     #[serde(default = "d_freq_range_steps_below")]
     pub freq_range_steps_below: u32,
@@ -170,12 +170,9 @@ pub struct FasRulesConfig {
     /// 温度降频时的最低 perf
     #[serde(default = "d_temp_perf")]
     pub core_temp_throttle_perf: f32,
-
-    /// CPU 负载辅助：前台线程利用率封顶的除数 (越小越激进)
-    #[serde(default = "d_util_cap_divisor")]
-    pub util_cap_divisor: f32,
 }
 
+fn default_fas_governor() -> Option<String> { Some("schedutil".to_owned()) }
 pub fn default_fps_gears() -> Vec<f32> { vec![30.0, 60.0, 90.0, 120.0, 144.0] }
 pub fn default_fps_margin() -> f32 { 3.0 }
 fn d_auto_cap() -> bool { true }
@@ -215,7 +212,6 @@ fn d_cold_ms() -> u64 { 3500 }
 fn d_verify_interval() -> u32 { 3 }
 fn d_temp_thresh() -> f64 { 0.0 }
 fn d_temp_perf() -> f32 { 0.70 }
-fn d_util_cap_divisor() -> f32 { 0.45 }
 
 impl FasRulesConfig {
     /// 校验并规范化配置：
@@ -265,7 +261,6 @@ impl FasRulesConfig {
         if !self.loading_perf_ceiling.is_finite() { self.loading_perf_ceiling = d_load_pc(); }
         if !self.post_loading_perf.is_finite() { self.post_loading_perf = d_post_perf(); }
         if !self.core_temp_throttle_perf.is_finite() { self.core_temp_throttle_perf = d_temp_perf(); }
-        if !self.util_cap_divisor.is_finite() { self.util_cap_divisor = d_util_cap_divisor(); }
         if !self.app_switch_resume_perf.is_finite() { self.app_switch_resume_perf = d_switch_perf(); }
         // loading 上下限拍平，防止 frame_pipeline clamp(min>max) panic
         if self.loading_perf_floor > self.loading_perf_ceiling {
@@ -300,7 +295,7 @@ impl FasRulesConfig {
 impl Default for FasRulesConfig {
     fn default() -> Self {
         Self {
-            governor: None,
+            governor: default_fas_governor(),
             freq_range_steps_below: d_freq_range_steps_below(),
             fps_gears: default_fps_gears(), fps_margin: default_fps_margin(),
             pid: PidCoefficients::default(),
@@ -336,7 +331,6 @@ impl Default for FasRulesConfig {
             per_app_margins: HashMap::new(),
             core_temp_threshold: d_temp_thresh(),
             core_temp_throttle_perf: d_temp_perf(),
-            util_cap_divisor: d_util_cap_divisor(),
         }
     }
 }

@@ -65,15 +65,16 @@ impl PidController {
         self.integral = self.integral.clamp(-self.integral_limit, self.integral_limit);
     }
 
-    /// 带利用率感知的 PID 计算
-    ///
-    /// 当前台线程 CPU 利用率很低时，说明瓶颈不在 CPU（可能是 GPU bound
-    /// 或 IO bound），此时 PID 拉频不会改善帧率，反而白给功耗。
-    /// 通过 util_gain 衰减 P 项增益，避免无效拉频。
-    pub(super) fn compute(&mut self, error: f32, inst_error: f32, norm: f32, fg_util: f32) -> f32 {
+    pub(super) fn compute(
+        &mut self,
+        error: f32,
+        inst_error: f32,
+        norm: f32,
+        allow_increase: bool,
+    ) -> f32 {
         let safe_norm = norm.clamp(0.5, 2.5);
 
-        if error < 0.0 {
+        if error < 0.0 && allow_increase {
             self.integral += error * safe_norm;
         } else {
             let leak = (0.70 + safe_norm * 0.08).clamp(0.70, 0.85);
@@ -91,17 +92,7 @@ impl PidController {
         self.filtered_deriv = self.filtered_deriv * (1.0 - d_alpha) + raw_deriv * d_alpha;
         self.prev_error = error;
 
-        // 利用率感知增益调制
-        // fg_util < 0.30 → GPU/IO bound，PID 增频无效，衰减 P 项
-        // fg_util ∈ [0.30, 1.0] → CPU bound，正常增益
-        // fg_util 无数据 (≤ 0.01) → 刚启动还没采样到，不衰减
-        let util_gain = if fg_util > 0.01 && fg_util < 0.30 {
-            0.3 + fg_util * 2.3  // 0.3 ~ 0.99
-        } else {
-            1.0
-        };
-
-        let p_term = self.kp * inst_error * util_gain;
+        let p_term = self.kp * inst_error;
         let i_term = self.ki * self.integral;
         let d_term = self.kd * self.filtered_deriv;
 

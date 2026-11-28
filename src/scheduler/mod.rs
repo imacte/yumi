@@ -32,7 +32,7 @@ mod monitor_health;
 use crate::i18n::{t, load_language, t_with_args};
 use crate::fluent_args; 
 use crate::utils; 
-use crate::common::DaemonEvent; 
+use crate::common::{DaemonEvent, FasMonitorRequest, FasTarget};
 use config::Config;
 use scheduler::CpuScheduler;
 use crate::logger;
@@ -105,7 +105,10 @@ pub(super) fn auto_compute_capacity_weights(policies: &[CpuPolicy]) -> Option<Ve
     }).collect())
 }
 
-pub fn start_scheduler_thread(rx: mpsc::Receiver<DaemonEvent>) -> Result<()> {
+pub fn start_scheduler_thread(
+    rx: mpsc::Receiver<DaemonEvent>,
+    fas_monitor_tx: tokio::sync::watch::Sender<FasMonitorRequest>,
+) -> Result<()> {
     let root = common::get_module_root();
     let config_path = root.join("config/config.yaml");
     let config_dir = root.join("config"); 
@@ -184,7 +187,11 @@ pub fn start_scheduler_thread(rx: mpsc::Receiver<DaemonEvent>) -> Result<()> {
             let mut is_screen_on = true;
             let mut cpu_health = monitor_health::MonitorHealth::default();
             let mut fps_health = monitor_health::MonitorHealth::default();
-            let mut game: Option<(i32, String, f64)> = None;
+            let mut game: Option<(FasTarget, String, f64)> = None;
+            let mut fas_monitor_request = FasMonitorRequest::default();
+            let mut cpu_monitor_available = true;
+            let mut next_fas_attempt = Instant::now();
+            let mut fas_start_failed = false;
             let mut clg_dirty = true;
             let mut next_restore = Instant::now();
             let temp_sensor_path = crate::utils::find_cpu_temp_path().unwrap_or_default();
@@ -227,6 +234,7 @@ pub fn start_scheduler_thread(rx: mpsc::Receiver<DaemonEvent>) -> Result<()> {
                         match message {
                             DaemonEvent::ScreenStateChange(screen_on) => {
                                 is_screen_on = screen_on;
+                                game = None;
                                 clg_dirty = true;
                                 fps_health.invalidate();
                                 // Release the previous owner before taking the
@@ -237,9 +245,11 @@ pub fn start_scheduler_thread(rx: mpsc::Receiver<DaemonEvent>) -> Result<()> {
                             }
                             DaemonEvent::ModeChange { package_name, pid, mode, temperature } => {
                                 let old_mode = mode_clone.lock().unwrap().clone();
-                                let game_changed = mode == "fas" && game.as_ref()
-                                    .is_none_or(|(old_pid, old_package, _)| *old_pid != pid || *old_package != package_name);
-                                if old_mode != mode || game_changed {
+                                let next_game = (is_screen_on && mode == "fas" && pid > 0)
+                                    .then_some((pid as u32, package_name.as_str()));
+                                let current_game = game.as_ref()
+                                    .map(|(target, package, _)| (target.pid, package.as_str()));
+                                if old_mode != mode || current_game != next_game {
                                     log::info!("{}", t_with_args("scheduler-mode-change-request", &fluent_args!(
                                         "old" => old_mode, "new" => mode.as_str(), "pkg" => package_name.as_str(), "temp" => temperature
                                     )));
@@ -250,51 +260,71 @@ pub fn start_scheduler_thread(rx: mpsc::Receiver<DaemonEvent>) -> Result<()> {
                                     if mode == "fas" && is_screen_on { cpu_governor.release(); }
                                     fps_health.invalidate();
                                     clg_dirty = true;
+                                    game = next_game.map(|(pid, package)| (
+                                        FasTarget { pid, started_at: Instant::now() },
+                                        package.to_owned(),
+                                        temperature,
+                                    ));
+                                    next_fas_attempt = now;
+                                    fas_start_failed = false;
                                 }
                                 *mode_clone.lock().unwrap() = mode.clone();
                                 let _ = utils::try_write_file(&mode_file_path, mode.as_bytes());
-                                game = if mode == "fas" { Some((pid, package_name, temperature)) } else { None };
-                                fas_controller.set_temperature(temperature);
                             }
-                            DaemonEvent::SystemLoadUpdate { core_utils, foreground_max_util, sampled_at } => {
+                            DaemonEvent::SystemLoadUpdate { core_utils, foreground_load, sampled_at } => {
                                 let valid = !core_utils.is_empty()
-                                    && core_utils.iter().all(|u| u.is_finite() && (0.0..=1.0).contains(u))
-                                    && foreground_max_util.is_finite() && (0.0..=1.0).contains(&foreground_max_util);
+                                    && core_utils.iter().all(|u| (0.0..=1.0).contains(u));
                                 if valid && cpu_health.observe(sampled_at, now) {
-                                    fas_controller.update_cpu_util(foreground_max_util);
-                                    fas_controller.update_core_utils(&core_utils);
+                                    cpu_monitor_available = true;
+                                    if let Some((target, utilization)) = foreground_load
+                                        && fas_controller.is_active()
+                                        && fas_monitor_request.foreground_target == Some(target)
+                                        && (0.0..=1.0).contains(&utilization)
+                                    {
+                                        fas_controller.update_cpu_util(utilization, sampled_at);
+                                    }
                                     if cpu_governor.is_active() { cpu_governor.on_load_update(&core_utils); }
                                 }
                             }
-                            DaemonEvent::FrameUpdate { frame_delta_ns, pid, sampled_at } => {
-                                if is_screen_on && cpu_health.ready(now)
+                            DaemonEvent::FrameUpdate { frame_delta_ns, target, sampled_at } => {
+                                if let Some((game_target, package, temperature)) = &game
+                                    && target == *game_target
+                                    && cpu_health.ready(now)
                                     && (1_000_000..=200_000_000).contains(&frame_delta_ns)
+                                    && fps_health.observe(sampled_at, now)
                                 {
-                                    if let Some((game_pid, package, temperature)) = &game {
-                                        if *game_pid > 0 && pid == *game_pid as u32 && fps_health.observe(sampled_at, now) {
-                                            if !fas_controller.is_active()
-                                                && !cpu_governor.restore_pending()
-                                                && !fas_controller.restore_pending()
-                                            {
-                                                fas_controller.load_policies(&current_rules.fas_rules);
-                                                if fas_controller.is_active() {
-                                                    fas_controller.set_game(*game_pid, package);
-                                                    fas_controller.set_temperature(*temperature);
-                                                    fas_controller.set_temp_threshold(current_rules.fas_rules.core_temp_threshold);
-                                                }
-                                            }
-                                            if !temp_sensor_path.is_empty() && last_temp_update.elapsed().as_secs() >= 3 {
-                                                if let Ok(raw_temp) = crate::utils::read_f64_from_file(&temp_sensor_path) {
-                                                    fas_controller.set_temperature(raw_temp / 1000.0);
-                                                }
-                                                last_temp_update = now;
-                                            }
-                                            fas_controller.update_frame(frame_delta_ns);
+                                    if !fas_controller.is_active()
+                                        && now >= next_fas_attempt
+                                        && !cpu_governor.restore_pending()
+                                        && !fas_controller.restore_pending()
+                                    {
+                                        next_fas_attempt = now + Duration::from_secs(2);
+                                        fas_controller.load_policies(&current_rules.fas_rules);
+                                        if fas_controller.is_active() {
+                                            fas_start_failed = false;
+                                            fas_controller.set_game(target.pid as i32, package);
+                                            fas_controller.set_temperature(*temperature);
+                                            fas_controller.set_temp_threshold(current_rules.fas_rules.core_temp_threshold);
+                                        } else if !fas_start_failed {
+                                            log::warn!("[FAS] No CPU policies available for PID {}; retrying in 2 seconds", target.pid);
+                                            fas_start_failed = true;
                                         }
+                                    }
+                                    if fas_controller.is_active() {
+                                        if !temp_sensor_path.is_empty() && last_temp_update.elapsed().as_secs() >= 3 {
+                                            if let Ok(raw_temp) = crate::utils::read_f64_from_file(&temp_sensor_path) {
+                                                fas_controller.set_temperature(raw_temp / 1000.0);
+                                            }
+                                            last_temp_update = now;
+                                        }
+                                        fas_controller.update_frame(frame_delta_ns, sampled_at, now);
                                     }
                                 }
                             }
-                            DaemonEvent::CpuMonitorUnavailable => cpu_health.invalidate(),
+                            DaemonEvent::CpuMonitorUnavailable => {
+                                cpu_monitor_available = false;
+                                cpu_health.invalidate();
+                            }
                             DaemonEvent::FpsProbeUnavailable => fps_health.invalidate(),
                             DaemonEvent::ConfigReload(new_rules) => {
                                 current_rules = new_rules;
@@ -334,6 +364,17 @@ pub fn start_scheduler_thread(rx: mpsc::Receiver<DaemonEvent>) -> Result<()> {
                     if (!cpu_health.ready(now) || !fps_health.ready(now)) && fas_controller.is_active() {
                         fas_controller.reset_all_freqs();
                         fas_controller.clear_game();
+                    }
+                    let fps_target = game.as_ref()
+                        .filter(|_| cpu_monitor_available)
+                        .map(|(target, _, _)| *target);
+                    let request = FasMonitorRequest {
+                        fps_target,
+                        foreground_target: fps_target.filter(|_| fas_controller.is_active()),
+                    };
+                    if request != fas_monitor_request {
+                        fas_monitor_tx.send_replace(request);
+                        fas_monitor_request = request;
                     }
                     clg_dirty = false;
                 }

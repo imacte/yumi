@@ -12,8 +12,8 @@ ignored_apps:
   - com.android.systemui
 
 fas_rules:
-  # system 沿用接管前的 CPU 调速器，也可以填设备支持的名称（如 schedutil）。
-  governor: system
+  # 优先使用 schedutil 按负载选频，设备不支持时沿用原调速器。也可显式填 system。
+  governor: schedutil
   freq_range_steps_below: 1  # 频率下限最多比目标频点低几档，0 表示单档
   # ── 全局默认档位 (未在 per_app_profiles 中配置的游戏使用) ──
   fps_gears: [30.0, 60.0, 90.0, 120.0, 144.0]

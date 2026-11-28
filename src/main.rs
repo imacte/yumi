@@ -54,9 +54,10 @@ fn main() -> Result<()> {
 
     // 3. 创建通信通道
     let (tx, rx) = mpsc::channel::<common::DaemonEvent>();
+    let (fas_monitor_tx, fas_monitor_rx) = tokio::sync::watch::channel(common::FasMonitorRequest::default());
 
     // 4. 启动 Scheduler
-    if let Err(e) = scheduler::start_scheduler_thread(rx) {
+    if let Err(e) = scheduler::start_scheduler_thread(rx, fas_monitor_tx) {
         error!("{}", t_with_args("scheduler-module-start-failed", &fluent_args!("error" => e.to_string())));
         return Err(e);
     }
@@ -66,7 +67,7 @@ fn main() -> Result<()> {
     let monitor_thread = thread::Builder::new()
         .name("monitor_core".to_string())
         .spawn(move || {
-            if let Err(e) = monitor::start_monitor(tx) {
+            if let Err(e) = monitor::start_monitor(tx, fas_monitor_rx) {
                 error!("{}", t_with_args("monitor-module-crashed", &fluent_args!("error" => e.to_string())));
             }
         })?;
